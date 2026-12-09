@@ -11,21 +11,25 @@ from ddgs import DDGS
 
 # ページ設定
 st.set_page_config(
-    page_title="YouTube AI グロース・コンサルタント Pro",
-    page_icon="📈",
+    page_title="YouTube AI Growth Consultant Pro",
     layout="wide"
 )
+
+# 日本標準時（JST）の定義（深夜0:00リセット用）
+JST = datetime.timezone(datetime.timedelta(hours=9))
+
 
 # --- サーバー全体で共有されるリロード対策＆結果キャッシュ ---
 @st.cache_resource
 def get_server_state():
     """ブラウザをリロードしても消えないサーバー側の管理領域"""
     return {
-        "date": datetime.date.today(),
+        "date": datetime.datetime.now(JST).date(),
         "total_runs_today": 0,
         "last_run_time": 0.0,
         "analysis_cache": {}  # 同じ動画の再分析を防ぐキャッシュ {cache_key: 結果辞書}
     }
+
 
 MAX_GLOBAL_FREE_RUNS_PER_DAY = 15  # アプリ全体で1日15回まで無料枠を提供
 COOLDOWN_SECONDS = 20              # 連続連打を防ぐ待機秒数
@@ -222,6 +226,7 @@ def agent1_research_context(client, data):
 あなたはYouTube業界に精通した冷静なリサーチャーです。
 【Web検索結果】【直近動画タイトル】【視聴者コメント】をもとに、この動画のジャンルと背景を整理してください。
 ※ネットの冗談・釣りタイトルと、客観的な事実を必ず区別してください。
+※見出しや本文に絵文字は一切使用しないでください。
 
 【Web検索結果】
 {web_info}
@@ -245,6 +250,7 @@ def agent2_visual_mapping(client, data, context_info, studio_csv_text):
     mapping_prompt = f"""
 あなたは映像の「行動記録・構成記録専門のアシスタント」です。
 勝手な解釈はせず、動画の**「視覚情報（画面配置・出演者や立ち絵・図解やテロップ）」と「音声・進行」の客観的事実**だけを記録してください。
+※見出しや本文に絵文字は一切使用しないでください。
 
 【ジャンル別の観察ルール（動画の種類に合わせて自動切替）】
 - **エンタメ・ゲーム実況・実写バラエティの場合**：演者同士の位置・服装・立ち絵・表情の変化、誰が誰に何を言ったか（ボケ・ツッコミ・無視など）を記録する。
@@ -287,11 +293,12 @@ def agent3_growth_consultant(client, data, context_info, visual_log, studio_csv_
 - **エンタメ・バラエティ・実況系**：笑い（Funny）、演者同士の掛け合い、冗談（プロレス）の構造、キャラ立ちを軸に分析する。
 - **解説・ビジネス・教育系**：興味深さ（Interesting）、納得感、話のテンポ、図解の分かりやすさ、視聴者が「難しくて飽きる瞬間」を軸に分析する。
 - **Vlog・ライフスタイル・料理系**：没入感、映像と音の心地よさ、カットのテンポ、憧れや共感を生む演出を軸に分析する。
-※解説系やVlogに対して、無理に「お笑い」や「プロレス」を当てはめないこと！
+※解説系やVlogに対して、無理に「お笑い」や「プロレス」を当てはめないこと。
 
 【絶対に守るルール】
 ・「ハイブリッド」「メタ認知」「ダイナミクス」「記号化」などの賢ぶったビジネス横文字は禁止。普通の日本語で鋭く書くこと。
 ・映像記録にない発言や演出を捏造しないこと。
+・見出しや本文に絵文字は一切使用しないこと。
 
 【公開アナリティクス数値データ】
 - 今回の再生数: {data['views']:,}回（直近平均: {data['avg_views']:,}回 → **平均比 {data['hit_ratio']:.2f}倍**）
@@ -308,15 +315,15 @@ def agent3_growth_consultant(client, data, context_info, visual_log, studio_csv_
 {visual_log}
 
 【出力してほしいコンサルティングレポート】
-1. **📊 アナリティクス × コンテンツ魅力の総合診断（伸びた理由と離脱の原因）**
+1. **アナリティクス × コンテンツ魅力の総合診断（伸びた理由と離脱の原因）**
    - 再生数（平均比 {data['hit_ratio']:.2f}倍）・高評価率・維持率などの数値と、本編の「構成・演出の仕掛け」がどう結びついているか診断してください。
-2. **📉 視聴者が飽きた・離脱したポイントの外科手術（維持率・テンポ分析）**
+2. **視聴者が飽きた・離脱したポイントの外科手術（維持率・テンポ分析）**
    - アナリティクスCSVの維持率データ（または映像のテンポ低下箇所）をもとに、「なぜここで視聴者が離脱したのか？」「編集や構成をどう直せば維持率を保てたか？」をタイムスタンプ付きで具体的に指摘してください。
-3. **🔥 視聴者の心を掴んだ「魅力の核心」トップ3（タイムスタンプ付き）**
+3. **視聴者の心を掴んだ「魅力の核心」トップ3（タイムスタンプ付き）**
    - そのジャンルにおいて視聴者の感情（笑い・納得・共感・没入感）を最も強く動かしたシーンを解剖してください。
-4. **🚀 次の動画をさらに伸ばすための具体的改善アクション（3つ）**
+4. **次の動画をさらに伸ばすための具体的改善アクション（3つ）**
    - 企画・タイトル・サムネ（CTR改善）、冒頭30秒〜中盤の編集（維持率改善）、視聴者エンゲージメントを高める仕掛けについて具体的なアクションを提示してください。
-5. **💡 このチャンネルの勝ちパターンを活かした「次回企画案」3選**
+5. **このチャンネルの勝ちパターンを活かした「次回企画案」3選**
    - そのまま撮影・制作に使える具体的な「仮タイトル」と「企画の狙い（1行）」を3つ提案してください。
 """
     return call_gemini_with_retry(client, prompt)
@@ -331,7 +338,7 @@ def render_analysis_result(result_bundle: dict, is_cached: bool = False):
     studio_csv_text = result_bundle["studio_csv_text"]
 
     if is_cached:
-        st.success("⚡ この動画はすでに分析済みのため、キャッシュから結果を即座に表示しました（API枠は消費していません）。")
+        st.success("この動画はすでに分析済みのため、キャッシュから結果を即座に表示しました（API枠は消費していません）。")
 
     col_img, col_info = st.columns([1, 2])
     with col_img:
@@ -360,16 +367,16 @@ def render_analysis_result(result_bundle: dict, is_cached: bool = False):
     st.divider()
 
     tab1, tab2, tab3, tab4 = st.tabs([
-        "🚀 グロース戦略・改善レポート",
-        "👁️ 映像・離脱ポイント記録",
-        "🕵️ 事前リサーチメモ",
-        "📊 読み込んだCSVデータ"
+        "グロース戦略・改善レポート",
+        "映像・離脱ポイント記録",
+        "事前リサーチメモ",
+        "読み込んだCSVデータ"
     ])
 
     with tab1:
         st.markdown(final_report)
         st.download_button(
-            label="📥 このレポートをテキストで保存",
+            label="レポートをMarkdown形式でダウンロード",
             data=final_report,
             file_name=f"youtube_analysis_{data['video_id']}.md",
             mime="text/markdown"
@@ -386,36 +393,36 @@ def render_analysis_result(result_bundle: dict, is_cached: bool = False):
 
 
 # --- UI（画面レイアウト） ---
-st.title("📈 YouTube AI グロース・コンサルタント Pro")
+st.title("YouTube AI Growth Consultant Pro")
 st.caption("全ジャンル対応｜アナリティクス（維持率・CTR・平均比）× 映像・構成分析から、離脱の原因と伸びる次の一手を導き出します。")
 
-# サーバー状態の日付リセット確認
+# サーバー状態の日付リセット確認（日本時間 0:00 基準）
 server_state = get_server_state()
-today = datetime.date.today()
+today = datetime.datetime.now(JST).date()
 if server_state["date"] != today:
     server_state["date"] = today
     server_state["total_runs_today"] = 0
-    server_state["analysis_cache"] = {}  # 日付が変わったらキャッシュもクリア
+    server_state["analysis_cache"] = {}
 
 with st.sidebar:
-    st.header("🔑 APIキー設定（任意）")
+    st.header("APIキー設定（任意）")
     st.caption("空欄のままでも、公開中の無料お試し枠でそのまま分析できます。")
     user_yt_key = st.text_input("YouTube Data API Key（任意）", type="password")
     user_gemini_key = st.text_input("Gemini API Key（任意）", type="password")
 
     st.divider()
-    st.header("📊 アナリティクス連携（任意）")
+    st.header("アナリティクス連携（任意）")
     uploaded_csv = st.file_uploader(
         "YouTube StudioのCSVをアップロード",
         type=["csv"],
         help="YouTube Studio > アナリティクス > 詳細モード > 右上のエクスポート(CSV)からダウンロードした維持率やCTRのCSVファイルを入れられます。"
     )
     if uploaded_csv:
-        st.success("✅ アナリティクスCSVを読み込みました！")
+        st.success("アナリティクスCSVを読み込みました。")
 
     st.divider()
     st.markdown("**使い方**")
-    st.markdown("1. 分析したいYouTube動画のURLを貼る\n2. （あれば）YouTube StudioのCSVを添付\n3. 「分析を開始する」をクリック")
+    st.markdown("1. 分析したいYouTube動画のURLを入力\n2. （任意）YouTube StudioのCSVを添付\n3. 「分析を開始する」をクリック")
 
 secret_yt_key = get_secret_key("YOUTUBE_API_KEY")
 secret_gemini_key = get_secret_key("GEMINI_API_KEY")
@@ -432,7 +439,7 @@ else:
 if using_free_tier and active_yt_key and active_gemini_key:
     remaining_today = max(0, MAX_GLOBAL_FREE_RUNS_PER_DAY - server_state["total_runs_today"])
     st.info(
-        f"🎁 現在 **APIキー不要の無料お試しモード** で公開中です（本日の全体残り枠: **{remaining_today} / {MAX_GLOBAL_FREE_RUNS_PER_DAY} 回**）\n\n"
+        f"現在 **APIキー不要の無料お試しモード** で公開中です（本日の全体残り枠: **{remaining_today} / {MAX_GLOBAL_FREE_RUNS_PER_DAY} 回**・毎日0:00リセット）\n\n"
         "※無制限に分析したい場合は、左サイドバーからご自身のAPIキーを入力してください。"
     )
 
@@ -441,7 +448,7 @@ video_input = st.text_input(
     placeholder="例: https://www.youtube.com/watch?v=..."
 )
 
-if st.button("🚀 アナリティクス＆面白さ分析を開始する", type="primary"):
+if st.button("アナリティクス＆構成分析を開始する", type="primary"):
     if not video_input:
         st.error("YouTube動画のURLまたはIDを入力してください。")
     else:
@@ -461,12 +468,12 @@ if st.button("🚀 アナリティクス＆面白さ分析を開始する", type
             st.error("APIキーが設定されていません。左側のサイドバーから YouTube API Key と Gemini API Key を入力してください。")
         elif using_free_tier and server_state["total_runs_today"] >= MAX_GLOBAL_FREE_RUNS_PER_DAY:
             st.warning(
-                "⚠️ 本日の無料お試し枠（全体上限）が終了しました。\n\n"
+                "本日の無料お試し枠（全体上限）が終了しました。\n\n"
                 "引き続き分析する場合は、左側のサイドバーにご自身の無料APIキー（Google AI Studio / Google Cloud）を入力してください。"
             )
         elif using_free_tier and (time.time() - server_state["last_run_time"] < COOLDOWN_SECONDS):
             wait = int(COOLDOWN_SECONDS - (time.time() - server_state["last_run_time"]))
-            st.warning(f"⏳ アクセス集中防止のため、あと {wait} 秒待ってから再度お試しください。")
+            st.warning(f"アクセス集中防止のため、あと {wait} 秒待ってから再度お試しください。")
         else:
             # 実行カウントを先に記録（リロード対策）
             if using_free_tier:
@@ -476,23 +483,23 @@ if st.button("🚀 アナリティクス＆面白さ分析を開始する", type
             client = genai.Client(api_key=active_gemini_key)
 
             try:
-                with st.spinner("📊 YouTubeアナリティクスデータと直近10本の平均値を取得中..."):
+                with st.spinner("YouTubeアナリティクスデータと直近10本の平均値を取得中..."):
                     data = get_youtube_analytics_data(active_yt_key, video_id)
 
-                with st.status("🤖 3つの専門AIエージェントが連携して分析中...", expanded=True) as status:
-                    st.write("🕵️ **エージェント①（リサーチ担当）**: ジャンル判定・チャンネル背景・文脈を調査中...")
+                with st.status("3つの専門AIエージェントが連携して分析中...", expanded=True) as status:
+                    st.write("**Step 1（リサーチ担当）**: ジャンル判定・チャンネル背景・文脈を調査中...")
                     context_info, queries = agent1_research_context(client, data)
                     st.write(f"└ 検索完了: `{', '.join(queries)}`")
 
-                    st.write("👁️ **エージェント②（映像・進行記録担当）**: 画面構成・演出・離脱箇所の映像を記録中...")
+                    st.write("**Step 2（映像・進行記録担当）**: 画面構成・演出・離脱箇所の映像を記録中...")
                     visual_log = agent2_visual_mapping(client, data, context_info, studio_csv_text)
                     st.write("└ 映像・進行タイムライン記録完了")
 
-                    st.write("🚀 **エージェント③（グロース戦略コンサルタント）**: 維持率・数値と魅力を統合し改善戦略を作成中...")
+                    st.write("**Step 3（グロース戦略コンサルタント）**: 維持率・数値と魅力を統合し改善戦略を作成中...")
                     final_report = agent3_growth_consultant(client, data, context_info, visual_log, studio_csv_text)
-                    st.write("└ コンサルティングレポート完成！")
+                    st.write("└ コンサルティングレポート完成")
 
-                    status.update(label="✅ すべての分析が完了しました！", state="complete", expanded=False)
+                    status.update(label="すべての分析が完了しました", state="complete", expanded=False)
 
                 result_bundle = {
                     "data": data,
@@ -509,7 +516,7 @@ if st.button("🚀 アナリティクス＆面白さ分析を開始する", type
 
             except RuntimeError as re_err:
                 if "QUOTA_EXCEEDED" in str(re_err):
-                    st.warning("🙏 現在アクセスが集中しており、本日の無料お試しAPI枠が上限に達しました。左側のサイドバーにご自身の無料APIキーを入力するとすぐにご利用いただけます。")
+                    st.warning("現在アクセスが集中しており、本日の無料お試しAPI枠が上限に達しました。左側のサイドバーにご自身の無料APIキーを入力するとすぐにご利用いただけます。")
                 else:
                     st.error(f"エラーが発生しました: {re_err}")
             except Exception as e:
