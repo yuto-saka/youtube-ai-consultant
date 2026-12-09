@@ -1,0 +1,453 @@
+import re
+import time
+import pandas as pd
+import streamlit as st
+from googleapiclient.discovery import build
+from google import genai
+from google.genai import types
+from ddgs import DDGS
+
+# ページ設定
+st.set_page_config(
+    page_title="YouTube AI グロース・コンサルタント Pro",
+    page_icon="📈",
+    layout="wide"
+)
+
+# セッション状態の初期化（無料お試し回数のカウント用）
+if "free_usage_count" not in st.session_state:
+    st.session_state.free_usage_count = 0
+
+MAX_FREE_RUNS_PER_SESSION = 2  # APIキー未入力時の1セッションあたり上限回数
+
+
+# --- ヘルパー関数 ---
+def get_secret_key(key_name: str) -> str:
+    """Streamlit CloudのSecrets（またはローカルのsecrets.toml）から安全にキーを取得する"""
+    try:
+        return st.secrets.get(key_name, "")
+    except Exception:
+        return ""
+
+
+def extract_video_id(url_or_id: str) -> str:
+    url_or_id = url_or_id.strip()
+    patterns = [
+        r"(?:v=|\/)([0-9A-Za-z_-]{11}).*",
+        r"^([0-9A-Za-z_-]{11})$"
+    ]
+    for p in patterns:
+        match = re.search(p, url_or_id)
+        if match:
+            return match.group(1)
+    return url_or_id
+
+
+def call_gemini_with_retry(client, contents, max_retries=3, wait_seconds=10):
+    for attempt in range(max_retries):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=contents
+            )
+            return response.text
+        except Exception as e:
+            err_str = str(e)
+            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                raise RuntimeError("QUOTA_EXCEEDED")
+            if "503" in err_str and attempt < max_retries - 1:
+                st.toast(f"サーバー混雑のため{wait_seconds}秒待機して再試行します ({attempt + 1}/{max_retries})")
+                time.sleep(wait_seconds)
+            else:
+                raise e
+
+
+def parse_analytics_csv(uploaded_file) -> str:
+    if uploaded_file is None:
+        return "（アナリティクスCSVは未アップロードです。公開データのみで分析します）"
+    try:
+        try:
+            df = pd.read_csv(uploaded_file, encoding="utf-8")
+        except UnicodeDecodeError:
+            uploaded_file.seek(0)
+            df = pd.read_csv(uploaded_file, encoding="cp932")
+
+        summary = "【アップロードされたYouTube Studio アナリティクスCSVデータ】\n"
+        summary += f"列名一覧: {', '.join(df.columns.tolist())}\n"
+        summary += f"全データ行数: {len(df)}行\n\n"
+        summary += "▼ データ抜粋（推移・数値）:\n"
+        summary += df.head(40).to_string(index=False)
+        return summary
+    except Exception as e:
+        return f"（CSV読み込みエラー: {e}）"
+
+
+def get_youtube_analytics_data(youtube_api_key: str, video_id: str):
+    youtube = build("youtube", "v3", developerKey=youtube_api_key)
+
+    video_res = youtube.videos().list(
+        part="snippet,statistics",
+        id=video_id
+    ).execute()
+
+    if not video_res["items"]:
+        raise ValueError("動画が見つかりませんでした。URLまたはIDを確認してください。")
+
+    item = video_res["items"][0]
+    snippet = item["snippet"]
+    stats = item["statistics"]
+    channel_id = snippet["channelId"]
+
+    views = int(stats.get("viewCount", 0))
+    likes = int(stats.get("likeCount", 0))
+    comment_count = int(stats.get("commentCount", 0))
+    like_rate = (likes / views * 100) if views > 0 else 0
+
+    comments = []
+    try:
+        comment_res = youtube.commentThreads().list(
+            part="snippet",
+            videoId=video_id,
+            maxResults=15,
+            order="relevance",
+            textFormat="plainText"
+        ).execute()
+        for c in comment_res["items"]:
+            comments.append(c["snippet"]["topLevelComment"]["snippet"]["textDisplay"])
+    except Exception:
+        comments.append("（コメントはオフになっています）")
+
+    recent_titles = []
+    recent_views = []
+    recent_like_rates = []
+    channel_desc = ""
+
+    try:
+        ch_res = youtube.channels().list(
+            part="snippet,contentDetails",
+            id=channel_id
+        ).execute()
+        if ch_res["items"]:
+            ch_item = ch_res["items"][0]
+            channel_desc = ch_item["snippet"].get("description", "")[:300]
+            uploads_playlist_id = ch_item["contentDetails"]["relatedPlaylists"]["uploads"]
+
+            pl_res = youtube.playlistItems().list(
+                part="snippet",
+                playlistId=uploads_playlist_id,
+                maxResults=10
+            ).execute()
+
+            recent_ids = []
+            for p in pl_res["items"]:
+                recent_titles.append(p["snippet"]["title"])
+                vid = p["snippet"]["resourceId"]["videoId"]
+                if vid != video_id:
+                    recent_ids.append(vid)
+
+            if recent_ids:
+                stats_res = youtube.videos().list(
+                    part="statistics",
+                    id=",".join(recent_ids)
+                ).execute()
+                for s_item in stats_res["items"]:
+                    s = s_item["statistics"]
+                    v = int(s.get("viewCount", 0))
+                    l = int(s.get("likeCount", 0))
+                    if v > 0:
+                        recent_views.append(v)
+                        recent_like_rates.append(l / v * 100)
+    except Exception:
+        pass
+
+    avg_views = int(sum(recent_views) / len(recent_views)) if recent_views else views
+    avg_like_rate = (sum(recent_like_rates) / len(recent_like_rates)) if recent_like_rates else like_rate
+    hit_ratio = (views / avg_views) if avg_views > 0 else 1.0
+
+    return {
+        "video_id": video_id,
+        "title": snippet["title"],
+        "channel": snippet["channelTitle"],
+        "thumbnail": snippet["thumbnails"].get("high", {}).get("url", ""),
+        "channel_desc": channel_desc,
+        "recent_titles": recent_titles,
+        "views": views,
+        "likes": likes,
+        "comment_count": comment_count,
+        "like_rate": like_rate,
+        "avg_views": avg_views,
+        "avg_like_rate": avg_like_rate,
+        "hit_ratio": hit_ratio,
+        "comments": comments
+    }
+
+
+def search_web(query: str, max_results=4) -> str:
+    results_text = []
+    try:
+        with DDGS() as ddgs:
+            results = ddgs.text(query, region="jp-jp", max_results=max_results)
+            for r in results:
+                results_text.append(f"・{r['title']}: {r['body']}")
+    except Exception as e:
+        results_text.append(f"検索エラー: {e}")
+    return "\n".join(results_text)
+
+
+# --- 3つのAIエージェント ---
+def agent1_research_context(client, data):
+    query_prompt = f"""
+以下のYouTube動画の裏にある背景（チャンネルの特色、出演者の関係性、過去の経緯、テーマの社会的背景など）を調べるためのWeb検索キーワードを3つだけ出力してください。
+1行に1キーワードずつ、余計な説明なしで書いてください。
+チャンネル名: {data['channel']} / タイトル: {data['title']}
+コメントの一部: {" / ".join(data['comments'][:5])}
+"""
+    q_text = call_gemini_with_retry(client, query_prompt)
+    queries = [q.strip() for q in q_text.strip().split("\n") if q.strip()][:3]
+
+    web_info = ""
+    for q in queries:
+        web_info += f"\n【検索語: {q}】\n" + search_web(q, max_results=4)
+
+    summary_prompt = f"""
+あなたはYouTube業界に精通した冷静なリサーチャーです。
+【Web検索結果】【直近動画タイトル】【視聴者コメント】をもとに、この動画のジャンルと背景を整理してください。
+※ネットの冗談・釣りタイトルと、客観的な事実を必ず区別してください。
+
+【Web検索結果】
+{web_info}
+
+【直近10本の動画タイトル】
+{chr(10).join([f"- {t}" for t in data['recent_titles']])}
+
+【視聴者コメント】
+{chr(10).join([f"- {c}" for c in data['comments'][:10]])}
+
+【出力項目】
+1. **動画ジャンルの判定**：（例：ゲーム実況・グループエンタメ / 実写バラエティ / ビジネス・教育解説 / Vlog・ライフスタイル / 料理・ハウツー など）
+2. **客観的な事実（ファクト）**：チャンネルの特色や出演者、扱っているテーマの確実な事実。
+3. **視聴者が期待している文脈・前提**：過去の動画からの流れ、内輪ネタ（プロレス）、または視聴者が抱えている悩み・好奇心など。
+"""
+    return call_gemini_with_retry(client, summary_prompt), queries
+
+
+def agent2_visual_mapping(client, data, context_info, studio_csv_text):
+    video_url = f"https://www.youtube.com/watch?v={data['video_id']}"
+    mapping_prompt = f"""
+あなたは映像の「行動記録・構成記録専門のアシスタント」です。
+勝手な解釈はせず、動画の**「視覚情報（画面配置・出演者や立ち絵・図解やテロップ）」と「音声・進行」の客観的事実**だけを記録してください。
+
+【ジャンル別の観察ルール（動画の種類に合わせて自動切替）】
+- **エンタメ・ゲーム実況・実写バラエティの場合**：演者同士の位置・服装・立ち絵・表情の変化、誰が誰に何を言ったか（ボケ・ツッコミ・無視など）を記録する。
+- **解説・ビジネス・教育系の場合**：冒頭の結論提示、話の論理構成、図解・スライド・強調テロップの切り替わり、説明が長くなる箇所を記録する。
+- **Vlog・ライフスタイル・料理系の場合**：映像のテンポ、カット割り、カメラワーク、BGM・環境音の変化、テロップやナレーションの入れ方を記録する。
+
+※もし【YouTube Studio アナリティクスCSV】に「視聴者維持率の急落ポイント（離脱が多い時間帯）」や「山場」がある場合は、**その時間帯に画面と音声で何が起きていたか**も必ずピンポイントで記録してください。
+
+【事前知識】
+{context_info}
+
+【YouTube Studio アナリティクスデータ】
+{studio_csv_text}
+
+【視聴者コメント】
+{chr(10).join([f"- {c}" for c in data['comments'][:10]])}
+
+【出力項目】
+1. **画面構成・出演者（または視覚要素）の整理**
+2. **重要な展開・演出のタイムライン記録（5〜7箇所）**
+   - タイムスタンプごとに、画面の変化と発言・ナレーションの事実を時系列で正確に記録。
+3. **離脱・維持率変化ポイントの映像記録（アナリティクスデータがある場合）**
+   - 数値が急落・維持されている時間帯に、動画内で何が起きていたかの事実記録。
+"""
+    contents = types.Content(
+        parts=[
+            types.Part(file_data=types.FileData(file_uri=video_url)),
+            types.Part(text=mapping_prompt)
+        ]
+    )
+    return call_gemini_with_retry(client, contents)
+
+
+def agent3_growth_consultant(client, data, context_info, visual_log, studio_csv_text):
+    prompt = f"""
+あなたはトップYouTuberのチャンネルを伸ばす「YouTubeグロース戦略コンサルタント兼・超一流の構成作家」です。
+【公開アナリティクス数値】【YouTube Studio 詳細データ（維持率・CTR等）】【事前文脈】【正確な映像・進行記録】を掛け合わせ、**「このチャンネルをさらに伸ばすための実践的な戦略レポート」**を作成してください。
+
+【ジャンル別の分析軸の自動切替ルール】
+- **エンタメ・バラエティ・実況系**：笑い（Funny）、演者同士の掛け合い、冗談（プロレス）の構造、キャラ立ちを軸に分析する。
+- **解説・ビジネス・教育系**：興味深さ（Interesting）、納得感、話のテンポ、図解の分かりやすさ、視聴者が「難しくて飽きる瞬間」を軸に分析する。
+- **Vlog・ライフスタイル・料理系**：没入感、映像と音の心地よさ、カットのテンポ、憧れや共感を生む演出を軸に分析する。
+※解説系やVlogに対して、無理に「お笑い」や「プロレス」を当てはめないこと！
+
+【絶対に守るルール】
+・「ハイブリッド」「メタ認知」「ダイナミクス」「記号化」などの賢ぶったビジネス横文字は禁止。普通の日本語で鋭く書くこと。
+・映像記録にない発言や演出を捏造しないこと。
+
+【公開アナリティクス数値データ】
+- 今回の再生数: {data['views']:,}回（直近平均: {data['avg_views']:,}回 → **平均比 {data['hit_ratio']:.2f}倍**）
+- 今回の高評価率: {data['like_rate']:.2f}%（直近平均: {data['avg_like_rate']:.2f}%）
+- コメント数: {data['comment_count']:,}件
+
+【YouTube Studio 詳細アナリティクスデータ（維持率・CTRなど）】
+{studio_csv_text}
+
+【事前文脈】
+{context_info}
+
+【正確な映像・進行記録】
+{visual_log}
+
+【出力してほしいコンサルティングレポート】
+1. **📊 アナリティクス × コンテンツ魅力の総合診断（伸びた理由と離脱の原因）**
+   - 再生数（平均比 {data['hit_ratio']:.2f}倍）・高評価率・維持率などの数値と、本編の「構成・演出の仕掛け」がどう結びついているか診断してください。
+2. **📉 視聴者が飽きた・離脱したポイントの外科手術（維持率・テンポ分析）**
+   - アナリティクスCSVの維持率データ（または映像のテンポ低下箇所）をもとに、「なぜここで視聴者が離脱したのか？」「編集や構成をどう直せば維持率を保てたか？」をタイムスタンプ付きで具体的に指摘してください。
+3. **🔥 視聴者の心を掴んだ「魅力の核心」トップ3（タイムスタンプ付き）**
+   - そのジャンルにおいて視聴者の感情（笑い・納得・共感・没入感）を最も強く動かしたシーンを解剖してください。
+4. **🚀 次の動画をさらに伸ばすための具体的改善アクション（3つ）**
+   - 企画・タイトル・サムネ（CTR改善）、冒頭30秒〜中盤の編集（維持率改善）、視聴者エンゲージメントを高める仕掛けについて具体的なアクションを提示してください。
+5. **💡 このチャンネルの勝ちパターンを活かした「次回企画案」3選**
+   - そのまま撮影・制作に使える具体的な「仮タイトル」と「企画の狙い（1行）」を3つ提案してください。
+"""
+    return call_gemini_with_retry(client, prompt)
+
+
+# --- UI（画面レイアウト） ---
+st.title("📈 YouTube AI グロース・コンサルタント Pro")
+st.caption("全ジャンル対応｜アナリティクス（維持率・CTR・平均比）× 映像・構成分析から、離脱の原因と伸びる次の一手を導き出します。")
+
+with st.sidebar:
+    st.header("🔑 APIキー設定（任意）")
+    st.caption("空欄のままでも、公開中の無料お試し枠でそのまま分析できます。")
+    user_yt_key = st.text_input("YouTube Data API Key（任意）", type="password")
+    user_gemini_key = st.text_input("Gemini API Key（任意）", type="password")
+
+    st.divider()
+    st.header("📊 アナリティクス連携（任意）")
+    uploaded_csv = st.file_uploader(
+        "YouTube StudioのCSVをアップロード",
+        type=["csv"],
+        help="YouTube Studio > アナリティクス > 詳細モード > 右上のエクスポート(CSV)からダウンロードした維持率やCTRのCSVファイルを入れられます。"
+    )
+    if uploaded_csv:
+        st.success("✅ アナリティクスCSVを読み込みました！")
+
+    st.divider()
+    st.markdown("**使い方**")
+    st.markdown("1. 分析したいYouTube動画のURLを貼る\n2. （あれば）YouTube StudioのCSVを添付\n3. 「分析を開始する」をクリック")
+
+# 使用するAPIキーの決定（ユーザー入力優先、なければSecretsの無料枠キーを使用）
+secret_yt_key = get_secret_key("YOUTUBE_API_KEY")
+secret_gemini_key = get_secret_key("GEMINI_API_KEY")
+
+using_free_tier = False
+if user_yt_key and user_gemini_key:
+    active_yt_key = user_yt_key
+    active_gemini_key = user_gemini_key
+else:
+    active_yt_key = secret_yt_key
+    active_gemini_key = secret_gemini_key
+    using_free_tier = True
+
+if using_free_tier and active_yt_key and active_gemini_key:
+    remaining = max(0, MAX_FREE_RUNS_PER_SESSION - st.session_state.free_usage_count)
+    st.info(f"🎁 現在 **APIキー不要の無料お試しモード** で動作中です（残り {remaining} 回／無制限に使う場合は左サイドバーからご自身のAPIキーを入力してください）")
+
+video_input = st.text_input(
+    "分析したいYouTube動画のURL または 動画ID を入力してください",
+    placeholder="例: https://www.youtube.com/watch?v=..."
+)
+
+if st.button("🚀 アナリティクス＆面白さ分析を開始する", type="primary"):
+    if not active_yt_key or not active_gemini_key:
+        st.error("APIキーが設定されていません。左側のサイドバーから YouTube API Key と Gemini API Key を入力してください。")
+    elif using_free_tier and st.session_state.free_usage_count >= MAX_FREE_RUNS_PER_SESSION:
+        st.warning("⚠️ 無料お試し枠の上限（2回）に達しました。引き続き分析する場合は、左側のサイドバーにご自身の無料APIキー（Google AI Studio / Google Cloud）を入力してください。")
+    elif not video_input:
+        st.error("YouTube動画のURLまたはIDを入力してください。")
+    else:
+        video_id = extract_video_id(video_input)
+        client = genai.Client(api_key=active_gemini_key)
+        studio_csv_text = parse_analytics_csv(uploaded_csv)
+
+        try:
+            with st.spinner("📊 YouTubeアナリティクスデータと直近10本の平均値を取得中..."):
+                data = get_youtube_analytics_data(active_yt_key, video_id)
+
+            col_img, col_info = st.columns([1, 2])
+            with col_img:
+                if data["thumbnail"]:
+                    st.image(data["thumbnail"], use_container_width=True)
+            with col_info:
+                st.subheader(data["title"])
+                st.write(f"**チャンネル:** {data['channel']}")
+
+                m1, m2, m3 = st.columns(3)
+                m1.metric(
+                    label="再生数（直近平均比）",
+                    value=f"{data['views']:,} 回",
+                    delta=f"平均の {data['hit_ratio']:.2f} 倍（平均 {data['avg_views']:,}回）"
+                )
+                m2.metric(
+                    label="高評価率（直近平均比）",
+                    value=f"{data['like_rate']:.2f} %",
+                    delta=f"{data['like_rate'] - data['avg_like_rate']:+.2f} %（平均 {data['avg_like_rate']:.2f}%）"
+                )
+                m3.metric(
+                    label="コメント数",
+                    value=f"{data['comment_count']:,} 件"
+                )
+
+            st.divider()
+
+            with st.status("🤖 3つの専門AIエージェントが連携して分析中...", expanded=True) as status:
+                st.write("🕵️ **エージェント①（リサーチ担当）**: ジャンル判定・チャンネル背景・文脈を調査中...")
+                context_info, queries = agent1_research_context(client, data)
+                st.write(f"└ 検索完了: `{', '.join(queries)}`")
+
+                st.write("👁️ **エージェント②（映像・進行記録担当）**: 画面構成・演出・離脱箇所の映像を記録中...")
+                visual_log = agent2_visual_mapping(client, data, context_info, studio_csv_text)
+                st.write("└ 映像・進行タイムライン記録完了")
+
+                st.write("🚀 **エージェント③（グロース戦略コンサルタント）**: 維持率・数値と魅力を統合し改善戦略を作成中...")
+                final_report = agent3_growth_consultant(client, data, context_info, visual_log, studio_csv_text)
+                st.write("└ コンサルティングレポート完成！")
+
+                status.update(label="✅ すべての分析が完了しました！", state="complete", expanded=False)
+
+            if using_free_tier:
+                st.session_state.free_usage_count += 1
+
+            tab1, tab2, tab3, tab4 = st.tabs([
+                "🚀 グロース戦略・改善レポート",
+                "👁️ 映像・離脱ポイント記録",
+                "🕵️ 事前リサーチメモ",
+                "📊 読み込んだCSVデータ"
+            ])
+
+            with tab1:
+                st.markdown(final_report)
+                st.download_button(
+                    label="📥 このレポートをテキストで保存",
+                    data=final_report,
+                    file_name=f"youtube_analysis_{video_id}.md",
+                    mime="text/markdown"
+                )
+
+            with tab2:
+                st.markdown(visual_log)
+
+            with tab3:
+                st.markdown(context_info)
+
+            with tab4:
+                st.text(studio_csv_text)
+
+        except RuntimeError as re_err:
+            if "QUOTA_EXCEEDED" in str(re_err):
+                st.warning("🙏 現在アクセスが集中しており、本日の無料お試しAPI枠が上限に達しました。左側のサイドバーにご自身の無料APIキー（Google AI Studio / Google Cloud）を入力するとすぐにご利用いただけます。")
+            else:
+                st.error(f"エラーが発生しました: {re_err}")
+        except Exception as e:
+            st.error(f"エラーが発生しました: {e}")
