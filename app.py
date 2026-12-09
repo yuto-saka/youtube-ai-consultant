@@ -11,7 +11,7 @@ from ddgs import DDGS
 
 # ページ設定
 st.set_page_config(
-    page_title="YouTube AI Growth Consultant Pro",
+    page_title="YouTube AI分析ツール",
     layout="wide"
 )
 
@@ -393,7 +393,7 @@ def render_analysis_result(result_bundle: dict, is_cached: bool = False):
 
 
 # --- UI（画面レイアウト） ---
-st.title("YouTube AI Growth Consultant Pro")
+st.title("YouTube AI分析ツール")
 st.caption("全ジャンル対応｜アナリティクス（維持率・CTR・平均比）× 映像・構成分析から、離脱の原因と伸びる次の一手を導き出します。")
 
 # サーバー状態の日付リセット確認（日本時間 0:00 基準）
