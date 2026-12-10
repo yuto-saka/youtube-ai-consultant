@@ -1,5 +1,4 @@
 import datetime
-import hashlib
 import re
 import time
 import pandas as pd
@@ -11,7 +10,7 @@ from ddgs import DDGS
 
 # ページ設定
 st.set_page_config(
-    page_title="YouTube AI分析ツール",
+    page_title="YouTube AIコンサルタント",
     layout="wide"
 )
 
@@ -19,15 +18,14 @@ st.set_page_config(
 JST = datetime.timezone(datetime.timedelta(hours=9))
 
 
-# --- サーバー全体で共有されるリロード対策＆結果キャッシュ ---
+# --- サーバー全体で共有されるリロード対策 ---
 @st.cache_resource
 def get_server_state():
     """ブラウザをリロードしても消えないサーバー側の管理領域"""
     return {
         "date": datetime.datetime.now(JST).date(),
         "total_runs_today": 0,
-        "last_run_time": 0.0,
-        "analysis_cache": {}  # 同じ動画の再分析を防ぐキャッシュ {cache_key: 結果辞書}
+        "last_run_time": 0.0
     }
 
 
@@ -336,16 +334,13 @@ def agent3_growth_consultant(client, data, context_info, visual_log, studio_csv_
     return call_gemini_with_retry(client, prompt)
 
 
-def render_analysis_result(result_bundle: dict, is_cached: bool = False):
+def render_analysis_result(result_bundle: dict):
     """分析結果を画面に描画する共通関数"""
     data = result_bundle["data"]
     final_report = result_bundle["final_report"]
     visual_log = result_bundle["visual_log"]
     context_info = result_bundle["context_info"]
     studio_csv_text = result_bundle["studio_csv_text"]
-
-    if is_cached:
-        st.success("この動画はすでに分析済みのため、キャッシュから結果を即座に表示しました（API枠は消費していません）。")
 
     col_img, col_info = st.columns([1, 2])
     with col_img:
@@ -400,7 +395,7 @@ def render_analysis_result(result_bundle: dict, is_cached: bool = False):
 
 
 # --- UI（画面レイアウト） ---
-st.title("YouTube AI分析ツール")
+st.title("YouTube AIコンサルタント")
 st.caption("全ジャンル対応｜アナリティクス（維持率・CTR・平均比）× 映像・構成分析から、離脱の原因と伸びる次の一手を導き出します。")
 
 # サーバー状態の日付リセット確認（日本時間 0:00 基準）
@@ -409,7 +404,6 @@ today = datetime.datetime.now(JST).date()
 if server_state["date"] != today:
     server_state["date"] = today
     server_state["total_runs_today"] = 0
-    server_state["analysis_cache"] = {}
 
 with st.sidebar:
     st.header("APIキー設定（任意）")
@@ -458,73 +452,60 @@ video_input = st.text_input(
 if st.button("アナリティクス＆構成分析を開始する", type="primary"):
     if not video_input:
         st.error("YouTube動画のURLまたはIDを入力してください。")
+    elif not active_yt_key or not active_gemini_key:
+        st.error("APIキーが設定されていません。左側のサイドバーから YouTube API Key と Gemini API Key を入力してください。")
+    elif using_free_tier and server_state["total_runs_today"] >= MAX_GLOBAL_FREE_RUNS_PER_DAY:
+        st.warning(
+            "本日の無料お試し枠（全体上限）が終了しました。\n\n"
+            "引き続き分析する場合は、左側のサイドバーにご自身の無料APIキー（Google AI Studio / Google Cloud）を入力してください。"
+        )
+    elif using_free_tier and (time.time() - server_state["last_run_time"] < COOLDOWN_SECONDS):
+        wait = int(COOLDOWN_SECONDS - (time.time() - server_state["last_run_time"]))
+        st.warning(f"アクセス集中防止のため、あと {wait} 秒待ってから再度お試しください。")
     else:
         video_id = extract_video_id(video_input)
         studio_csv_text = parse_analytics_csv(uploaded_csv)
 
-        # キャッシュキーの作成（動画ID ＋ CSV内容のハッシュ）
-        csv_hash = hashlib.md5(studio_csv_text.encode("utf-8")).hexdigest()[:8]
-        cache_key = f"{video_id}_{csv_hash}"
+        # 実行カウントを先に記録（リロード対策）
+        if using_free_tier:
+            server_state["total_runs_today"] += 1
+            server_state["last_run_time"] = time.time()
 
-        # 1. すでに同じ動画（＋同じCSV条件）がキャッシュにある場合はAPIを使わず即表示
-        if cache_key in server_state["analysis_cache"]:
-            render_analysis_result(server_state["analysis_cache"][cache_key], is_cached=True)
+        client = genai.Client(api_key=active_gemini_key)
 
-        # 2. 新規分析の場合のチェック
-        elif not active_yt_key or not active_gemini_key:
-            st.error("APIキーが設定されていません。左側のサイドバーから YouTube API Key と Gemini API Key を入力してください。")
-        elif using_free_tier and server_state["total_runs_today"] >= MAX_GLOBAL_FREE_RUNS_PER_DAY:
-            st.warning(
-                "本日の無料お試し枠（全体上限）が終了しました。\n\n"
-                "引き続き分析する場合は、左側のサイドバーにご自身の無料APIキー（Google AI Studio / Google Cloud）を入力してください。"
-            )
-        elif using_free_tier and (time.time() - server_state["last_run_time"] < COOLDOWN_SECONDS):
-            wait = int(COOLDOWN_SECONDS - (time.time() - server_state["last_run_time"]))
-            st.warning(f"アクセス集中防止のため、あと {wait} 秒待ってから再度お試しください。")
-        else:
-            # 実行カウントを先に記録（リロード対策）
-            if using_free_tier:
-                server_state["total_runs_today"] += 1
-                server_state["last_run_time"] = time.time()
+        try:
+            with st.spinner("YouTubeアナリティクスデータと直近10本の平均値を取得中..."):
+                data = get_youtube_analytics_data(active_yt_key, video_id)
 
-            client = genai.Client(api_key=active_gemini_key)
+            with st.status("3つの専門AIエージェントが連携して分析中...", expanded=True) as status:
+                st.write("**Step 1（リサーチ担当）**: ジャンル判定・チャンネル背景・文脈を調査中...")
+                context_info, queries = agent1_research_context(client, data)
+                st.write(f"└ 検索完了: `{', '.join(queries)}`")
 
-            try:
-                with st.spinner("YouTubeアナリティクスデータと直近10本の平均値を取得中..."):
-                    data = get_youtube_analytics_data(active_yt_key, video_id)
+                st.write("**Step 2（映像・進行記録担当）**: 画面構成・演出・離脱箇所の映像を記録中...")
+                visual_log = agent2_visual_mapping(client, data, context_info, studio_csv_text)
+                st.write("└ 映像・進行タイムライン記録完了")
 
-                with st.status("3つの専門AIエージェントが連携して分析中...", expanded=True) as status:
-                    st.write("**Step 1（リサーチ担当）**: ジャンル判定・チャンネル背景・文脈を調査中...")
-                    context_info, queries = agent1_research_context(client, data)
-                    st.write(f"└ 検索完了: `{', '.join(queries)}`")
+                st.write("**Step 3（グロース戦略コンサルタント）**: 維持率・数値と魅力を統合し改善戦略を作成中...")
+                final_report = agent3_growth_consultant(client, data, context_info, visual_log, studio_csv_text)
+                st.write("└ コンサルティングレポート完成")
 
-                    st.write("**Step 2（映像・進行記録担当）**: 画面構成・演出・離脱箇所の映像を記録中...")
-                    visual_log = agent2_visual_mapping(client, data, context_info, studio_csv_text)
-                    st.write("└ 映像・進行タイムライン記録完了")
+                status.update(label="すべての分析が完了しました", state="complete", expanded=False)
 
-                    st.write("**Step 3（グロース戦略コンサルタント）**: 維持率・数値と魅力を統合し改善戦略を作成中...")
-                    final_report = agent3_growth_consultant(client, data, context_info, visual_log, studio_csv_text)
-                    st.write("└ コンサルティングレポート完成")
+            result_bundle = {
+                "data": data,
+                "final_report": final_report,
+                "visual_log": visual_log,
+                "context_info": context_info,
+                "studio_csv_text": studio_csv_text
+            }
 
-                    status.update(label="すべての分析が完了しました", state="complete", expanded=False)
+            render_analysis_result(result_bundle)
 
-                result_bundle = {
-                    "data": data,
-                    "final_report": final_report,
-                    "visual_log": visual_log,
-                    "context_info": context_info,
-                    "studio_csv_text": studio_csv_text
-                }
-
-                # サーバー側にキャッシュ保存（同じ動画の連続分析を防止）
-                server_state["analysis_cache"][cache_key] = result_bundle
-
-                render_analysis_result(result_bundle, is_cached=False)
-
-            except RuntimeError as re_err:
-                if "QUOTA_EXCEEDED" in str(re_err):
-                    st.warning("現在アクセスが集中しており、本日の無料お試しAPI枠が上限に達しました。左側のサイドバーにご自身の無料APIキーを入力するとすぐにご利用いただけます。")
-                else:
-                    st.error(f"エラーが発生しました: {re_err}")
-            except Exception as e:
-                st.error(f"エラーが発生しました: {e}")
+        except RuntimeError as re_err:
+            if "QUOTA_EXCEEDED" in str(re_err):
+                st.warning("現在アクセスが集中しており、本日の無料お試しAPI枠が上限に達しました。左側のサイドバーにご自身の無料APIキーを入力するとすぐにご利用いただけます。")
+            else:
+                st.error(f"エラーが発生しました: {re_err}")
+        except Exception as e:
+            st.error(f"エラーが発生しました: {e}")
